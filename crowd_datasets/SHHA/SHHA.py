@@ -8,38 +8,77 @@ import cv2
 import glob
 import scipy.io as io
 
+from .augmentations import CrowdAugmentation, random_crop_enhanced
+
+
 class SHHA(Dataset):
-    def __init__(self, data_root, transform=None, train=False, patch=False, flip=False):
+    """
+    Generic crowd counting dataset loader.
+
+    Loads image/GT point pairs from list files in the format:
+        <relative/img/path>  <relative/gt/path>
+
+    GT files are plain text with one point per line:  x y
+
+    Args:
+        data_root: root directory that contains the list files and data
+        train_list: filename of the training list (relative to data_root)
+        eval_list: filename of the evaluation list (relative to data_root)
+        transform: torchvision transforms to apply to PIL images
+        train: if True, load training split; else load eval split
+        patch: if True, use random patch cropping (training)
+        flip: if True, use random horizontal flip (training)
+    """
+
+    def __init__(self, data_root, transform=None, train=False, patch=False, flip=False,
+                 train_list="shanghai_tech_part_a_train.list",
+                 eval_list="shanghai_tech_part_a_test.list"):
         self.root_path = data_root
-        self.train_lists = "shanghai_tech_part_a_train.list"
-        self.eval_list = "shanghai_tech_part_a_test.list"
-        # there may exist multiple list files
-        self.img_list_file = self.train_lists.split(',')
+        self.train_lists = train_list
+        self.eval_list = eval_list
+
+        # select the correct split
         if train:
-            self.img_list_file = self.train_lists.split(',')
+            list_files = self.train_lists.split(',')
         else:
-            self.img_list_file = self.eval_list.split(',')
+            list_files = self.eval_list.split(',')
 
         self.img_map = {}
-        self.img_list = []
         # loads the image/gt pairs
-        for _, train_list in enumerate(self.img_list_file):
-            train_list = train_list.strip()
-            with open(os.path.join(self.root_path, train_list)) as fin:
+        for list_file in list_files:
+            list_file = list_file.strip()
+            list_path = os.path.join(self.root_path, list_file)
+            if not os.path.exists(list_path):
+                raise FileNotFoundError(
+                    f"Dataset list file not found: {list_path}\n"
+                    f"Please ensure the dataset is properly set up at: {self.root_path}"
+                )
+            with open(list_path) as fin:
                 for line in fin:
-                    if len(line) < 2: 
+                    if len(line) < 2:
                         continue
                     line = line.strip().split()
                     self.img_map[os.path.join(self.root_path, line[0].strip())] = \
                                     os.path.join(self.root_path, line[1].strip())
+
         self.img_list = sorted(list(self.img_map.keys()))
         # number of samples
         self.nSamples = len(self.img_list)
-        
+
         self.transform = transform
         self.train = train
         self.patch = patch
         self.flip = flip
+
+        # New augmentation pipeline
+        if self.train:
+            self.aug_pipeline = CrowdAugmentation(
+                crop_size=(128, 128),
+                scale_range=(0.7, 1.3),
+                enable_color_jitter=True,
+                enable_perspective=False,
+                enable_erasing=False
+            )
 
     def __len__(self):
         return self.nSamples
@@ -51,43 +90,44 @@ class SHHA(Dataset):
         gt_path = self.img_map[img_path]
         # load image and ground truth
         img, point = load_data((img_path, gt_path), self.train)
-        # applu augumentation
+
+        # Apply enhanced augmentations before tensor conversion
+        if self.train:
+            img, point = self.aug_pipeline(img, point)
+
+        # apply basic transform (ToTensor, Normalize)
         if self.transform is not None:
             img = self.transform(img)
 
-        if self.train:
-            # data augmentation -> random scale
-            scale_range = [0.7, 1.3]
-            min_size = min(img.shape[1:])
-            scale = random.uniform(*scale_range)
-            # scale the image and points
-            if scale * min_size > 128:
-                img = torch.nn.functional.upsample_bilinear(img.unsqueeze(0), scale_factor=scale).squeeze(0)
-                point *= scale
-        # random crop augumentaiton
+        # random crop augmentation
         if self.train and self.patch:
-            img, point = random_crop(img, point)
-            for i, _ in enumerate(point):
-                point[i] = torch.Tensor(point[i])
+            img_np, point_list = random_crop_enhanced(img, point, crop_h=128, crop_w=128, num_patches=4)
+            img = torch.Tensor(img_np)
+            point = [torch.Tensor(p) for p in point_list]
+        else:
+            if not self.train:
+                point = [point]
+            img = torch.Tensor(img).unsqueeze(0) if self.train else torch.Tensor(img)
+
         # random flipping
         if random.random() > 0.5 and self.train and self.flip:
-            # random flip
-            img = torch.Tensor(img[:, :, :, ::-1].copy())
+            # random flip horizontally
+            img = torch.flip(img, [3]) if self.patch else torch.flip(img, [2])
             for i, _ in enumerate(point):
-                point[i][:, 0] = 128 - point[i][:, 0]
+                if len(point[i]) > 0:
+                    point[i][:, 0] = 128 - point[i][:, 0] if self.patch else img.shape[-1] - point[i][:, 0]
 
-        if not self.train:
-            point = [point]
-
-        img = torch.Tensor(img)
         # pack up related infos
         target = [{} for i in range(len(point))]
         for i, _ in enumerate(point):
-            target[i]['point'] = torch.Tensor(point[i])
+            target[i]['point'] = torch.Tensor(point[i]) if not isinstance(point[i], torch.Tensor) else point[i]
             image_id = int(img_path.split('/')[-1].split('.')[0].split('_')[-1])
             image_id = torch.Tensor([image_id]).long()
             target[i]['image_id'] = image_id
             target[i]['labels'] = torch.ones([point[i].shape[0]]).long()
+
+        if not self.train and not self.patch:
+            img = img.squeeze(0) if len(img.shape) == 4 else img
 
         return img, target
 
@@ -106,28 +146,3 @@ def load_data(img_gt_path, train):
             points.append([x, y])
 
     return img, np.array(points)
-
-# random crop augumentation
-def random_crop(img, den, num_patch=4):
-    half_h = 128
-    half_w = 128
-    result_img = np.zeros([num_patch, img.shape[0], half_h, half_w])
-    result_den = []
-    # crop num_patch for each image
-    for i in range(num_patch):
-        start_h = random.randint(0, img.size(1) - half_h)
-        start_w = random.randint(0, img.size(2) - half_w)
-        end_h = start_h + half_h
-        end_w = start_w + half_w
-        # copy the cropped rect
-        result_img[i] = img[:, start_h:end_h, start_w:end_w]
-        # copy the cropped points
-        idx = (den[:, 0] >= start_w) & (den[:, 0] <= end_w) & (den[:, 1] >= start_h) & (den[:, 1] <= end_h)
-        # shift the corrdinates
-        record_den = den[idx]
-        record_den[:, 0] -= start_w
-        record_den[:, 1] -= start_h
-
-        result_den.append(record_den)
-
-    return result_img, result_den

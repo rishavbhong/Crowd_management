@@ -8,3 +8,8 @@ scipy
 matplotlib
 Pillow
 opencv-python
+# === NEW: Added for upgraded P2PNet framework ===
+timm>=0.9.0            # Modern backbone models (ConvNeXt, EfficientNet, etc.)
+onnx>=1.14.0           # ONNX model export
+onnxruntime-gpu        # ONNX Runtime GPU inference
+fvcore                 # FLOPs counting and model analysis
